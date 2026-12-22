@@ -4,6 +4,22 @@ All notable changes to **Taskbar Tray & Clock Tweaks** are documented in this fi
 
 # Changelog
 
+## [1.7.3] - 2026-12-22
+
+### Added
+- **Content vertical offset** setting under *Taskbar size & icons*. It moves the taskbar buttons and system tray up (negative) or down (positive) without moving the background. Range: -100 to 100, default: 0.
+ 
+### Fixed
+- Taskbar contents not following a reduced taskbar height, including the system tray on newer Windows 11 builds.
+- System tray layout changing unexpectedly at heights that match Windows' own sizes, such as 32.
+- Taskbar buttons being laid out as a small taskbar at some custom heights.
+- Frame height rounding mismatches with display scaling.
+- Progress bar width on taskbar buttons on newer builds.
+- Disabling the mod not waiting for the taskbar to redraw before unloading.
+ 
+### Credits
+- Size and layout fixes ported from [`taskbar-icon-size`](https://github.com/ramensoftware/windhawk-mods/blob/main/mods/taskbar-icon-size.wh.cpp) 1.3.11 by m417z.
+
 ## [1.7.2] - 2026-11-02
 
 ### Added
