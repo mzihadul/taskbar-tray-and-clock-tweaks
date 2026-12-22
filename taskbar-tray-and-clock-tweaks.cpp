@@ -2,7 +2,7 @@
 // @id              taskbar-tray-and-clock-tweaks
 // @name            Taskbar Tray & Clock Tweaks
 // @description     Taskbar clock with live metrics, media info, weather and prayer times; system tray icon control; taskbar size and transparency; and XAML control styling.
-// @version         1.7.2
+// @version         1.7.3
 // @author          mzihadul
 // @github          https://github.com/mzihadul/taskbar-tray-and-clock-tweaks
 // @include         explorer.exe
@@ -143,7 +143,7 @@ Use the adjustments setting to match your local mosque's timetable. Times are sh
 Gives the taskbar background rounded corners. With a shape selected, the Fully Transparent, Blurry Glass and Liquid Glass modes are drawn inside the shape and Mica is not applied.
 
 ### Size & icons
-Icons are normally 24x24, a downscaled 32x32 that looks blurry. Set the icon size to 32 (or any other size) for crisp icons, and adjust the taskbar height and button width to match. Small icon settings apply to newer builds with small taskbar icons.
+Icons are normally 24x24, a downscaled 32x32 that looks blurry. Set the icon size to 32 (or any other size) for crisp icons, and adjust the taskbar height and button width to match. Small icon settings apply to newer builds with small taskbar icons. If the contents don't look centered, adjust the content vertical offset.
 
 ### Dynamic transparency
 With a transparency mode set, the taskbar can switch to the default opaque look on a monitor while a window is maximized there, and go back to your mode when it is restored.
@@ -795,6 +795,13 @@ Simple switches that generate the matching control styles for you, so common twe
     $name: Small taskbar button width
     $description: >-
       Small button width in pixels (Windows 11 default: 32). Same builds as above.
+  - ContentVerticalOffset: 0
+    $name: Content vertical offset
+    $description: >-
+      Moves the taskbar buttons and system tray up (negative values) or down
+      (positive values), in pixels. The taskbar background stays in place. Use it
+      to fine-tune centering, especially with a small taskbar height. Contents
+      moved past the taskbar edge are cut off.
   $name: Taskbar size & icons
   $description: >-
     Windows 11 new taskbar only. Ignored when customizing the old taskbar, and on Windows 10.
@@ -986,6 +993,7 @@ using namespace std::string_view_literals;
 
 #include <winrt/Windows.Data.Xml.Dom.h>
 #include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Foundation.Numerics.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Globalization.h>
 #include <winrt/Windows.Graphics.Effects.h>
@@ -8192,6 +8200,7 @@ struct {
     int taskbarButtonWidth;
     int iconSizeSmall;
     int taskbarButtonWidthSmall;
+    int contentVerticalOffset;
 } g_iconSizeSettings;
 
 std::atomic<bool> g_iconSizeSystemTrayModuleHooked;
@@ -8666,6 +8675,35 @@ bool IsRuntimeClass(void* pThis, std::wstring_view className) {
     return it->second == className;
 }
 
+size_t GetVcallThunkVtableOffset(void* thunk) {
+#if defined(_M_X64)
+    // mov rax, [rcx]
+    // mov rax, [rax+0x90]
+    static const std::regex regex(R"(mov \w+, \[\w+\+0x([0-9a-f]+)\])",
+                                  std::regex_constants::icase);
+#elif defined(_M_ARM64)
+    // ldr x16, [x0]
+    // ldr x16, [x16, #0x90]
+    static const std::regex regex(R"(ldr\s+x\d+, \[x\d+, #0x([0-9a-f]+)\])",
+                                  std::regex_constants::icase);
+#else
+#error "Unsupported architecture"
+#endif
+
+    return OffsetFromAssemblyRegex(thunk, 0, regex, 2);
+}
+
+// IFrameworkElement vtable offsets, past the 6 IInspectable methods.
+constexpr size_t kFrameworkElementPutWidthOffset = (6 + 10) * sizeof(void*);
+constexpr size_t kFrameworkElementPutHeightOffset = (6 + 12) * sizeof(void*);
+
+using FrameworkElement_SetDouble_t = void(WINAPI*)(void* pThis,
+                                                   void* method,
+                                                   double* value);
+
+// enumTaskbarSize is a winrt::WindowsUdk::UI::Shell::TaskbarSize: 0 small, 1
+// regular, 2 large. The mod isn't compatible with the small size, so the
+// taskbar is made to see the regular size instead.
 int OverrideTaskbarSettingsSize(PCSTR sourceFunctionName,
                                 void* pThis,
                                 int enumTaskbarSize) {
@@ -8974,6 +9012,54 @@ void TaskbarController_OnGroupingModeChanged_InitOffsets() {
     GetTaskbarFrameOffset();
 }
 
+double GetFrameHeightMatchingWindow(FrameworkElement frameElement, int height) {
+    auto xamlRoot = frameElement.XamlRoot();
+    if (!xamlRoot) {
+        return height;
+    }
+
+    double scale = xamlRoot.RasterizationScale();
+    int dpi = static_cast<int>(std::lround(scale * 96));
+    int windowHeight = MulDiv(height, dpi, 96);
+    if (std::floor(height * scale + 0.5) == windowHeight) {
+        return height;
+    }
+
+    return windowHeight / scale;
+}
+
+bool ApplyFrameHeightMatchingWindow(FrameworkElement frameElement) {
+    int taskbarHeight = g_taskbarHeight;
+    if (g_unloading || !taskbarHeight ||
+        frameElement.Height() != taskbarHeight) {
+        return false;
+    }
+
+    double height = GetFrameHeightMatchingWindow(frameElement, taskbarHeight);
+    if (height == taskbarHeight || IsVerticalTaskbar()) {
+        return false;
+    }
+
+    Wh_Log(L"Adjusting frame height for the XAML scale: %d->%f", taskbarHeight,
+           height);
+    frameElement.Height(height);
+    return true;
+}
+
+void UpdateTaskbarFrameContentGridHeight(FrameworkElement taskbarFrameElement) {
+    auto contentGrid = Media::VisualTreeHelper::GetParent(taskbarFrameElement)
+                           .try_as<FrameworkElement>();
+    if (contentGrid) {
+        double height = taskbarFrameElement.Height();
+        double contentGridHeight = contentGrid.Height();
+        if (contentGridHeight > 0 && contentGridHeight != height) {
+            Wh_Log(L"Adjusting contentGrid.Height: %f->%f", contentGridHeight,
+                   height);
+            contentGrid.Height(height);
+        }
+    }
+}
+
 using TaskbarController_UpdateFrameHeight_t = void(WINAPI*)(void* pThis);
 TaskbarController_UpdateFrameHeight_t
     TaskbarController_UpdateFrameHeight_Original;
@@ -9007,15 +9093,7 @@ void WINAPI TaskbarController_UpdateFrameHeight_Hook(void* pThis) {
     taskbarFrameElement.MaxHeight(std::numeric_limits<double>::infinity());
     TaskbarController_UpdateFrameHeight_Original(pThis);
 
-    auto contentGrid = Media::VisualTreeHelper::GetParent(taskbarFrameElement)
-                           .try_as<FrameworkElement>();
-    if (contentGrid) {
-        double height = taskbarFrameElement.Height();
-        double contentGridHeight = contentGrid.Height();
-        if (contentGridHeight > 0 && contentGridHeight != height) {
-            contentGrid.Height(height);
-        }
-    }
+    UpdateTaskbarFrameContentGridHeight(taskbarFrameElement);
 }
 
 using SystemTraySecondaryController_UpdateFrameSize_t =
@@ -9037,6 +9115,78 @@ void WINAPI SystemTrayFrame_Height_Hook(void* pThis, double value) {
     }
 
     SystemTrayFrame_Height_Original(pThis, value);
+}
+
+// The height setter in builds with newer C++/WinRT versions.
+FrameworkElement_SetDouble_t SystemTrayFrame_SetDouble_Original;
+void WINAPI SystemTrayFrame_SetDouble_Hook(void* pThis,
+                                           void* method,
+                                           double* value) {
+    // Wh_Log(L">");
+
+    if (g_inSystemTrayController_UpdateFrameSize && g_taskbarHeight &&
+        GetVcallThunkVtableOffset(method) == kFrameworkElementPutHeightOffset &&
+        !IsVerticalTaskbar()) {
+        Wh_Log(L">");
+        double height = g_taskbarHeight;
+        SystemTrayFrame_SetDouble_Original(pThis, method, &height);
+        return;
+    }
+
+    SystemTrayFrame_SetDouble_Original(pThis, method, value);
+}
+
+// The omni button style and the show desktop button column width are picked by
+// comparing the frame height with the stock 24 (collapsed), 32 (small) and 72
+// (tablet posture), and collapsed omni buttons don't take input. The checks get
+// the stock height, and only they do, as the linker folds the height getter
+// with the one of unrelated elements, such as the taskbar frame, on some
+// builds.
+thread_local bool g_inSystemTrayFrameModeCheck;
+
+using SystemTrayFrame_GetStyle_t = int(WINAPI*)(void* pThis, void** style);
+SystemTrayFrame_GetStyle_t SystemTrayFrame_GetStyle_Original;
+int WINAPI SystemTrayFrame_GetStyle_Hook(void* pThis, void** style) {
+    Wh_Log(L">");
+
+    g_inSystemTrayFrameModeCheck = true;
+
+    int ret = SystemTrayFrame_GetStyle_Original(pThis, style);
+
+    g_inSystemTrayFrameModeCheck = false;
+
+    return ret;
+}
+
+using SystemTrayFrame_GetShowDesktopButtonColumnWidth_t =
+    int(WINAPI*)(void* pThis, double* width);
+SystemTrayFrame_GetShowDesktopButtonColumnWidth_t
+    SystemTrayFrame_GetShowDesktopButtonColumnWidth_Original;
+int WINAPI SystemTrayFrame_GetShowDesktopButtonColumnWidth_Hook(void* pThis,
+                                                                double* width) {
+    Wh_Log(L">");
+
+    g_inSystemTrayFrameModeCheck = true;
+
+    int ret =
+        SystemTrayFrame_GetShowDesktopButtonColumnWidth_Original(pThis, width);
+
+    g_inSystemTrayFrameModeCheck = false;
+
+    return ret;
+}
+
+using SystemTrayFrame_Height_get_t = double(WINAPI*)(void* pThis);
+SystemTrayFrame_Height_get_t SystemTrayFrame_Height_get_Original;
+double WINAPI SystemTrayFrame_Height_get_Hook(void* pThis) {
+    // Wh_Log(L">");
+
+    if (g_inSystemTrayFrameModeCheck && !IsVerticalTaskbar() &&
+        g_originalTaskbarHeight) {
+        return g_originalTaskbarHeight;
+    }
+
+    return SystemTrayFrame_Height_get_Original(pThis);
 }
 
 thread_local winrt::Windows::Foundation::Size*
@@ -9063,6 +9213,41 @@ FrameworkElementOverrides_MeasureOverride_Hook(
                                                               availableSize);
 }
 
+// Moves an element visually, without affecting the layout.
+void SetElementVerticalOffset(FrameworkElement element, float offset) {
+    auto translation = element.Translation();
+    if (translation.y != offset) {
+        translation.y = offset;
+        element.Translation(translation);
+    }
+}
+
+// Shifts the direct children of the named child panel of a frame element.
+void ApplyContentVerticalOffset(FrameworkElement frameElement,
+                                PCWSTR panelName) {
+    try {
+        auto panel = FindChildByName(frameElement, panelName);
+        if (!panel) {
+            return;
+        }
+
+        float offset =
+            g_unloading || IsVerticalTaskbar()
+                ? 0.0f
+                : static_cast<float>(g_iconSizeSettings.contentVerticalOffset);
+
+        EnumChildElements(panel, [offset](FrameworkElement child) {
+            // The background stays where it is.
+            if (winrt::get_class_name(child) != L"Taskbar.TaskbarBackground") {
+                SetElementVerticalOffset(child, offset);
+            }
+            return false;
+        });
+    } catch (const winrt::hresult_error& ex) {
+        Wh_Log(L"Error %08X: %s", ex.code().value, ex.message().c_str());
+    }
+}
+
 using SystemTrayFrame_MeasureOverride_t =
     int(WINAPI*)(void* pThis,
                  winrt::Windows::Foundation::Size size,
@@ -9072,6 +9257,16 @@ int WINAPI SystemTrayFrame_MeasureOverride_Hook(
     void* pThis,
     winrt::Windows::Foundation::Size size,
     winrt::Windows::Foundation::Size* resultSize) {
+    FrameworkElement systemTrayFrameElement = nullptr;
+    ((IUnknown*)pThis)
+        ->QueryInterface(winrt::guid_of<FrameworkElement>(),
+                         winrt::put_abi(systemTrayFrameElement));
+    if (systemTrayFrameElement) {
+        ApplyFrameHeightMatchingWindow(systemTrayFrameElement);
+        ApplyContentVerticalOffset(systemTrayFrameElement,
+                                   L"SystemTrayFrameGrid");
+    }
+
     if (!g_originalTaskbarHeight ||
         !FrameworkElementOverrides_MeasureOverride_Original ||
         IsVerticalTaskbar()) {
@@ -9098,10 +9293,44 @@ int WINAPI TaskbarFrame_MeasureOverride_Hook(
     winrt::Windows::Foundation::Size size,
     winrt::Windows::Foundation::Size* resultSize) {
     g_hookCallCounter++;
+
+    FrameworkElement taskbarFrameElement = nullptr;
+    ((IUnknown*)pThis)
+        ->QueryInterface(winrt::guid_of<FrameworkElement>(),
+                         winrt::put_abi(taskbarFrameElement));
+    if (taskbarFrameElement &&
+        ApplyFrameHeightMatchingWindow(taskbarFrameElement)) {
+        UpdateTaskbarFrameContentGridHeight(taskbarFrameElement);
+    }
+
     int ret = TaskbarFrame_MeasureOverride_Original(pThis, size, resultSize);
+
+    if (taskbarFrameElement) {
+        ApplyContentVerticalOffset(taskbarFrameElement, L"RootGrid");
+    }
     g_pendingMeasureOverride = false;
     g_hookCallCounter--;
     return ret;
+}
+
+// The small frame state is picked by comparing the frame size against the stock
+// 32, which a customized taskbar height matches by coincidence, so the buttons
+// are laid out for a posture the taskbar isn't in, most visibly the widgets
+// button, which renders its card for the small extent. The taskbar is made to
+// see the regular size anyway.
+using TaskbarFrame_UpdateIsSmallFrame_t = void(WINAPI*)(void* pThis,
+                                                        bool isSmallFrame);
+TaskbarFrame_UpdateIsSmallFrame_t TaskbarFrame_UpdateIsSmallFrame_Original;
+void WINAPI TaskbarFrame_UpdateIsSmallFrame_Hook(void* pThis,
+                                                 bool isSmallFrame) {
+    Wh_Log(L"> isSmallFrame=%d", isSmallFrame);
+
+    if (isSmallFrame && !g_unloading) {
+        Wh_Log(L"Setting isSmallFrame to false");
+        isSmallFrame = false;
+    }
+
+    TaskbarFrame_UpdateIsSmallFrame_Original(pThis, isSmallFrame);
 }
 
 using TaskbarFrame_GetMetrics_t = void*(WINAPI*)(void* pThis, void* metrics);
@@ -9871,16 +10100,43 @@ void WINAPI SearchButtonBase_UpdateButtonPadding_Hook(void* pThis) {
     SetSearchButtonRootPanelWidth(panelElement);
 }
 
+// The hooked setters are folded with the ones of other element types, and other
+// elements are given the posture height as well, such as the running indicator,
+// whose small posture extent is 16.
+bool IsProgressBarPostureWidth(void* pThis, double width) {
+    return g_taskListButtonPostureIconHeight &&
+           width == g_taskListButtonPostureIconHeight &&
+           IsRuntimeClass(pThis, L"Microsoft.UI.Xaml.Controls.ProgressBar");
+}
+
 using ProgressBar_Width_t = void(WINAPI*)(void* pThis, double width);
 ProgressBar_Width_t ProgressBar_Width_Original;
 void WINAPI ProgressBar_Width_Hook(void* pThis, double width) {
-    if (g_taskListButtonPostureIconHeight &&
-        width == g_taskListButtonPostureIconHeight &&
-        IsRuntimeClass(pThis, L"Microsoft.UI.Xaml.Controls.ProgressBar")) {
+    Wh_Log(L"> width=%f", width);
+
+    if (IsProgressBarPostureWidth(pThis, width)) {
         width = g_taskListButtonCustomIconHeight;
+        Wh_Log(L"Setting width: %f->%f", g_taskListButtonPostureIconHeight,
+               width);
     }
 
     ProgressBar_Width_Original(pThis, width);
+}
+
+// The width setter in builds with newer C++/WinRT versions.
+FrameworkElement_SetDouble_t ProgressBar_SetDouble_Original;
+void WINAPI ProgressBar_SetDouble_Hook(void* pThis,
+                                       void* method,
+                                       double* value) {
+    if (IsProgressBarPostureWidth(pThis, *value) &&
+        GetVcallThunkVtableOffset(method) == kFrameworkElementPutWidthOffset) {
+        double width = g_taskListButtonCustomIconHeight;
+        Wh_Log(L"Setting width: %f->%f", *value, width);
+        ProgressBar_SetDouble_Original(pThis, method, &width);
+        return;
+    }
+
+    ProgressBar_SetDouble_Original(pThis, method, value);
 }
 
 using SHAppBarMessage_t = decltype(&SHAppBarMessage);
@@ -9937,6 +10193,8 @@ void LoadIconSizeSettings() {
     g_iconSizeSettings.iconSizeSmall = Wh_GetIntSetting(L"TaskbarSize.IconSizeSmall");
     g_iconSizeSettings.taskbarButtonWidthSmall =
         Wh_GetIntSetting(L"TaskbarSize.TaskbarButtonWidthSmall");
+    g_iconSizeSettings.contentVerticalOffset = std::clamp<int>(
+        Wh_GetIntSetting(L"TaskbarSize.ContentVerticalOffset"), -100, 100);
 }
 
 bool ProtectAndMemcpy(DWORD protect, void* dst, const void* src, size_t size) {
@@ -10003,7 +10261,7 @@ void ApplySettingsIconSize(int taskbarHeight) {
                            SPI_SETLOGICALDPIOVERRIDE, 0,
                            SMTO_ABORTIFHUNG | SMTO_NORMAL, 2000, &sendResult1);
 
-        for (int i = 0; i < 20 && !g_unloading; i++) {
+        for (int i = 0; i < 20; i++) {
             if (!g_pendingMeasureOverride) break;
             Sleep(50);
         }
@@ -10026,7 +10284,7 @@ void ApplySettingsIconSize(int taskbarHeight) {
                        SMTO_ABORTIFHUNG | SMTO_NORMAL, 2000, &sendResult2);
 
     if (!IsVerticalTaskbar()) {
-        for (int i = 0; i < 20 && !g_unloading; i++) {
+        for (int i = 0; i < 20; i++) {
             if (!g_pendingMeasureOverride) break;
             Sleep(50);
         }
@@ -10085,6 +10343,30 @@ bool HookSystemTraySymbols(HMODULE module) {
             &SystemTrayFrame_Height_Original,
             SystemTrayFrame_Height_Hook,
             true,
+        },
+        {
+            {LR"(void __cdecl winrt::impl::consume_general<struct winrt::Windows::UI::Xaml::IFrameworkElement,struct winrt::SystemTray::SystemTrayFrame,int (__cdecl winrt::impl::abi<struct winrt::Windows::UI::Xaml::IFrameworkElement,void>::type::*)(double) noexcept,double &>(struct winrt::SystemTray::SystemTrayFrame const *,int (__cdecl winrt::impl::abi<struct winrt::Windows::UI::Xaml::IFrameworkElement,void>::type::*)(double) noexcept,double &))"},
+            &SystemTrayFrame_SetDouble_Original,
+            SystemTrayFrame_SetDouble_Hook,
+            true,  // From SystemTray.dll 2609.4001.0.6000.
+        },
+        {
+            {LR"(public: virtual int __cdecl winrt::impl::produce<struct winrt::SystemTray::implementation::SystemTrayFrame,struct winrt::SystemTray::ISystemTrayFrame>::GetStyle(void * *))"},
+            &SystemTrayFrame_GetStyle_Original,
+            SystemTrayFrame_GetStyle_Hook,
+            true,  // Missing in older Windows 11 versions.
+        },
+        {
+            {LR"(public: virtual int __cdecl winrt::impl::produce<struct winrt::SystemTray::implementation::SystemTrayFrame,struct winrt::SystemTray::ISystemTrayFrame>::GetShowDesktopButtonColumnWidth(double *))"},
+            &SystemTrayFrame_GetShowDesktopButtonColumnWidth_Original,
+            SystemTrayFrame_GetShowDesktopButtonColumnWidth_Hook,
+            true,  // Missing in older Windows 11 versions.
+        },
+        {
+            {LR"(public: __cdecl winrt::impl::consume_Windows_UI_Xaml_IFrameworkElement<struct winrt::SystemTray::implementation::SystemTrayFrame>::Height(void)const )"},
+            &SystemTrayFrame_Height_get_Original,
+            SystemTrayFrame_Height_get_Hook,
+            true,  // Missing in older Windows 11 versions.
         },
         {
             {LR"(public: virtual int __cdecl winrt::impl::produce<struct winrt::SystemTray::implementation::SystemTrayFrame,struct winrt::Windows::UI::Xaml::IFrameworkElementOverrides>::MeasureOverride(struct winrt::Windows::Foundation::Size,struct winrt::Windows::Foundation::Size *))"},
@@ -10225,6 +10507,12 @@ bool HookTaskbarViewDllSymbols(HMODULE module,
             TaskbarFrame_MeasureOverride_Hook,
         },
         {
+            {LR"(public: void __cdecl winrt::Taskbar::implementation::TaskbarFrame::UpdateIsSmallFrame(bool))"},
+            &TaskbarFrame_UpdateIsSmallFrame_Original,
+            TaskbarFrame_UpdateIsSmallFrame_Hook,
+            true,  // Missing in older Windows 11 versions.
+        },
+        {
             {LR"(public: struct winrt::Taskbar::implementation::TaskbarFrameMetrics __cdecl winrt::Taskbar::implementation::TaskbarFrame::GetMetrics(void)const )"},
             &TaskbarFrame_GetMetrics_Original,
             TaskbarFrame_GetMetrics_Hook,
@@ -10303,6 +10591,12 @@ bool HookTaskbarViewDllSymbols(HMODULE module,
             ProgressBar_Width_Hook,
             true,
         },
+        {
+            {LR"(void __cdecl winrt::impl::consume_general<struct winrt::Windows::UI::Xaml::IFrameworkElement,struct winrt::Microsoft::UI::Xaml::Controls::ProgressBar,int (__cdecl winrt::impl::abi<struct winrt::Windows::UI::Xaml::IFrameworkElement,void>::type::*)(double) noexcept,double &>(struct winrt::Microsoft::UI::Xaml::Controls::ProgressBar const *,int (__cdecl winrt::impl::abi<struct winrt::Windows::UI::Xaml::IFrameworkElement,void>::type::*)(double) noexcept,double &))"},
+            &ProgressBar_SetDouble_Original,
+            ProgressBar_SetDouble_Hook,
+            true,  // From Taskbar.View.dll 2609.10000.100.6000.
+        },
     };
 
     WindhawkUtils::SYMBOL_HOOK symbolHooksSystemTray[] = {
@@ -10335,6 +10629,24 @@ bool HookTaskbarViewDllSymbols(HMODULE module,
             &SystemTrayFrame_Height_Original,
             SystemTrayFrame_Height_Hook,
             true,
+        },
+        {
+            {LR"(public: virtual int __cdecl winrt::impl::produce<struct winrt::SystemTray::implementation::SystemTrayFrame,struct winrt::SystemTray::ISystemTrayFrame>::GetStyle(void * *))"},
+            &SystemTrayFrame_GetStyle_Original,
+            SystemTrayFrame_GetStyle_Hook,
+            true,  // Missing in older Windows 11 versions.
+        },
+        {
+            {LR"(public: virtual int __cdecl winrt::impl::produce<struct winrt::SystemTray::implementation::SystemTrayFrame,struct winrt::SystemTray::ISystemTrayFrame>::GetShowDesktopButtonColumnWidth(double *))"},
+            &SystemTrayFrame_GetShowDesktopButtonColumnWidth_Original,
+            SystemTrayFrame_GetShowDesktopButtonColumnWidth_Hook,
+            true,  // Missing in older Windows 11 versions.
+        },
+        {
+            {LR"(public: __cdecl winrt::impl::consume_Windows_UI_Xaml_IFrameworkElement<struct winrt::SystemTray::implementation::SystemTrayFrame>::Height(void)const )"},
+            &SystemTrayFrame_Height_get_Original,
+            SystemTrayFrame_Height_get_Hook,
+            true,  // Missing in older Windows 11 versions.
         },
         {
             {LR"(public: virtual int __cdecl winrt::impl::produce<struct winrt::SystemTray::implementation::SystemTrayFrame,struct winrt::Windows::UI::Xaml::IFrameworkElementOverrides>::MeasureOverride(struct winrt::Windows::Foundation::Size,struct winrt::Windows::Foundation::Size *))"},
