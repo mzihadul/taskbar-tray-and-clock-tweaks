@@ -142,7 +142,7 @@ CalendarEvents:
   IncludeAllDay: 0
   NoEventText: No upcoming events
 TaskbarAppearance:
-  TransparencyMode: transparent
+  TransparencyMode: default
   TransparencyAlpha: 100
   DynamicTransparency: 'off'
   HideTaskbarApps: 1
@@ -154,6 +154,7 @@ TaskbarSize:
   TaskbarButtonWidth: 20
   IconSizeSmall: 16
   TaskbarButtonWidthSmall: 32
+  ContentVerticalOffset: 0
 TaskbarShape:
   Style: default
   CornerRadius: 0
